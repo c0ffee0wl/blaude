@@ -1642,9 +1642,12 @@ _hardcoded_env_vars=(
     # with them set, unless the organization requires Trusted Devices.
     DO_NOT_TRACK=1 DISABLE_TELEMETRY=1
 )
-# DISABLE_GROWTHBOOK disables the feature-flag layer that gates Remote Control
-# eligibility, so it MUST be absent in Remote Control mode (forced unset below).
-[[ "$remote_control_mode" != true ]] && _hardcoded_env_vars+=(DISABLE_GROWTHBOOK=1)
+# CLAUDE_CODE_DISABLE_FEATURE_FLAGS (2.1.319+) and its older name DISABLE_GROWTHBOOK
+# (the only one 2.1.124-2.1.318 read; still honoured) disable the feature-flag
+# layer that gates Remote Control eligibility. One list feeds both branches: set
+# here in normal sessions, forced unset below in Remote Control mode.
+_feature_flag_kill_vars=(CLAUDE_CODE_DISABLE_FEATURE_FLAGS DISABLE_GROWTHBOOK)
+[[ "$remote_control_mode" != true ]] && _hardcoded_env_vars+=("${_feature_flag_kill_vars[@]/%/=1}")
 _setenv_pairs "${_hardcoded_env_vars[@]}"
 
 # Hardcoded env-var unsets — forced absent regardless of host env.
@@ -1686,9 +1689,9 @@ _hardcoded_unsetenv_vars=(
     CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_PID
     CLAUDE_JOB_DIR
 )
-# Remote Control mode: force the two feature-flag kill switches absent (so the
-# eligibility check can run; CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC would otherwise
-# ride the CLAUDE_* prefix in) plus the auth vars that block RC — it needs
+# Remote Control mode: force the feature-flag kill switches absent (so the
+# eligibility check can run; the CLAUDE_* ones would otherwise ride the prefix
+# in) plus the auth vars that block RC — it needs
 # a full-scope claude.ai OAuth session, so a host ANTHROPIC_API_KEY or limited-scope
 # CLAUDE_CODE_OAUTH_TOKEN must not reach the sandbox (either triggers the misleading
 # "Remote Control is not yet enabled" error). Listing them here also enters them
@@ -1696,7 +1699,7 @@ _hardcoded_unsetenv_vars=(
 # ANTHROPIC_*/CLAUDE_* prefix match can't re-pass them.
 if [[ "$remote_control_mode" == true ]]; then
     _hardcoded_unsetenv_vars+=(
-        DISABLE_GROWTHBOOK CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+        "${_feature_flag_kill_vars[@]}" CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
         ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
     )
 fi
@@ -1752,6 +1755,7 @@ claude_env_vars=(
     # OpenTelemetry exporter + W3C trace context
     OTEL_METRICS_EXPORTER OTEL_LOGS_EXPORTER OTEL_TRACES_EXPORTER
     OTEL_EXPORTER_OTLP_PROTOCOL OTEL_EXPORTER_OTLP_ENDPOINT OTEL_EXPORTER_OTLP_HEADERS
+    OTEL_EXPORTER_OTLP_TIMEOUT
     OTEL_EXPORTER_OTLP_METRICS_PROTOCOL OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
     OTEL_EXPORTER_OTLP_LOGS_PROTOCOL OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
     OTEL_EXPORTER_OTLP_TRACES_PROTOCOL OTEL_EXPORTER_OTLP_TRACES_ENDPOINT

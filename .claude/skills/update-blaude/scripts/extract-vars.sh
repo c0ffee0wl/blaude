@@ -7,13 +7,22 @@
 set -euo pipefail
 BLAUDE="${1:-blaude}"
 
+# The feature-flag kill switches live in one shared array that both the
+# hardcoded-setenv and the RC-mode unset lists expand ("${_feature_flag_kill_vars[@]}"),
+# so their names never appear literally in either list. Expand that reference
+# back into the names before the section filters below see it.
+ff_vars=$(sed -n 's/^_feature_flag_kill_vars=(\(.*\))$/\1/p' "$BLAUDE")
+expand_ff() { sed "s/\"\${_feature_flag_kill_vars\[@\][^\"]*\"/$ff_vars/g"; }
+
 echo "=== HARDCODED (forced via _hardcoded_env_vars KEY=VALUE pairs) ==="
 # Stored as KEY=VALUE pairs; extract the KEY part only. Reads the conditional
-# `+=` lines too (DISABLE_GROWTHBOOK is appended outside Remote Control mode).
+# `+=` lines too (the feature-flag kill switches are appended outside Remote
+# Control mode, via the shared array, without a literal `=`).
 awk '/_hardcoded_env_vars\+?=\(/{f=1} f{print} f&&/\)/{f=0}' "$BLAUDE" \
   | grep -v '^\s*#' \
-  | grep -oE '[A-Z_][A-Z0-9_]*=' \
-  | tr -d '=' \
+  | { grep -oE '[A-Z_][A-Z0-9_]*=|_feature_flag_kill_vars\[@\]' || true; } \
+  | sed "s/_feature_flag_kill_vars\[@\]/$ff_vars/" \
+  | tr ' =' '\n\n' | grep . \
   | sort -u
 
 echo ""
@@ -31,6 +40,7 @@ echo ""
 echo "=== FORCE-UNSET (_hardcoded_unsetenv_vars, incl. RC-mode conditionals) ==="
 awk '/_hardcoded_unsetenv_vars\+?=\(/{f=1} f{print} f&&/\)/{f=0}' "$BLAUDE" \
   | grep -v '^\s*#' \
+  | expand_ff \
   | grep -oE '\b[A-Z][A-Z0-9_]+\b' \
   | sort -u
 
