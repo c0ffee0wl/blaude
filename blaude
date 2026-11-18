@@ -1255,7 +1255,11 @@ _bind_managed_dir() {
 # above; its argv prefix goes through the same token loop). statusLine,
 # fileSuggestion and subagentStatusLine commands only lose UI when dangling
 # (blank status line, empty @-autocomplete, default subagent rows), but a
-# managed admin set them, so they are bound the same way.
+# managed admin set them, so they are bound the same way. subagentStatusLine
+# was removed upstream in 2.1.323 (the key still loads, it is just ignored);
+# it stays in the set for hosts pinned to an older Claude Code.
+# proxyAuthHelper has no documented shape yet; a command string is assumed,
+# like apiKeyHelper (see the skill's managed-command-keys.md).
 #
 # Bind the directory holding each script, not the bare file, so a helper that
 # sources a sibling still resolves. (The SHELL_PREFIX/PROCESS_WRAPPER binds take the opposite call
@@ -1319,7 +1323,8 @@ _mount_managed_config_paths() {
                          .subagentStatusLine?.command?, .apiKeyHelper?,
                          .awsCredentialExport?, .awsAuthRefresh?,
                          .gcpAuthRefresh?, .processWrapper?,
-                         .otelHeadersHelper?, .policyHelper?.path?,
+                         .otelHeadersHelper?, .proxyAuthHelper?,
+                         .policyHelper?.path?,
                          .sandbox?.bwrapPath?, .sandbox?.socatPath?,
                          .sandbox?.ripgrep?.command?,
                          ($mkt[] | .headersHelper?)
@@ -1770,7 +1775,7 @@ claude_env_vars=(
     OTEL_METRICS_INCLUDE_SESSION_ID OTEL_METRICS_INCLUDE_VERSION OTEL_METRICS_INCLUDE_ACCOUNT_UUID
     OTEL_METRICS_INCLUDE_ENTRYPOINT OTEL_METRICS_INCLUDE_RESOURCE_ATTRIBUTES
     OTEL_METRICS_INCLUDE_REPOSITORY OTEL_LOG_MANAGED_SETTINGS
-    OTEL_RESOURCE_ATTRIBUTES OTEL_LOG_RAW_API_BODIES
+    OTEL_RESOURCE_ATTRIBUTES OTEL_RESOURCE_INCLUDE_HOST OTEL_LOG_RAW_API_BODIES
     # Standard OTel SDK attribute-length caps (Claude Code 2.1.214+); the per-signal
     # LOGRECORD/SPAN variants are read the same way.
     OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT
@@ -1980,27 +1985,39 @@ if _apparmor_restricts_userns && [[ ! -f /etc/apparmor.d/bwrap ]]; then
 fi
 
 # WSL2 workarounds: mitigate 9P/drvfs race conditions
-# The 9P filesystem used for /mnt/* host mounts has known bugs (still unfixed):
+# The 9P filesystem used for Windows drive mounts has known bugs, never fixed:
 #   - https://github.com/microsoft/WSL/issues/8443 (fstat ENOENT after rename)
-#   - https://github.com/microsoft/WSL/issues/13105 (follow-up, still open)
+#   - https://github.com/microsoft/WSL/issues/13105 (follow-up)
+# Both were closed by the inactivity bot in June 2025, not by a fix.
 # The only reliable fix is to use the native ext4 filesystem (/home/...) instead.
+# (WSL 3.x is a package version, not a new architecture — see CLAUDE.md.)
 if [[ "$wsl_mode" == true ]]; then
     _dbg "WSL2 detected: applying workarounds"
 
-    # Warn if workspace is on Windows filesystem (9P) - once per session
-    # Intentionally in /tmp, not $_cache_dir: a UX "warned once" flag, not
-    # trusted input — only its existence is checked, so a forged flag merely
-    # suppresses a warning. The per-reboot reset (/tmp cleared on boot) is wanted.
+    # Warn once per session if the workspace is on a Windows drive mounted
+    # over 9P. Keyed on the filesystem type, not the /mnt/ prefix: automount.root
+    # in wsl.conf can move the drives elsewhere, and /mnt/wsl holds ext4 disks
+    # from `wsl --mount` that have no such bug. virtiofs (.wslconfig opt-in) is
+    # deliberately not warned about — nothing shows the bug there.
+    #
+    # The flag is intentionally in /tmp, not $_cache_dir: a UX "warned once"
+    # flag, not trusted input — only its existence is checked, so a forged flag
+    # merely suppresses a warning. The per-reboot reset (/tmp cleared on boot)
+    # is wanted.
     wsl_mnt_warned="/tmp/blaude-mnt-warned-${_host_uid}"
-    if [[ "$current_dir" == /mnt/* && ! -f "$wsl_mnt_warned" ]]; then
-        echo "Warning: Workspace is on Windows filesystem (/mnt/*)." >&2
-        echo "  WSL2's 9P protocol has known bugs causing spurious ENOENT errors." >&2
-        echo "  For best reliability, move your project to the Linux filesystem:" >&2
-        echo "  e.g., /home/\$USER/projects/ instead of /mnt/c/..." >&2
-        echo "" >&2
-        read -n 1 -s -r -p "Press any key to continue..." >&2
-        echo "" >&2
-        : > "$wsl_mnt_warned" 2>/dev/null || true
+    if [[ ! -f "$wsl_mnt_warned" ]]; then
+        _ws_fstype=$(findmnt -no FSTYPE -T "$current_dir" 2>/dev/null)
+        # Empty: no findmnt on this host — fall back to the old path test.
+        if [[ "$_ws_fstype" == 9p || ( -z "$_ws_fstype" && "$current_dir" == /mnt/* ) ]]; then
+            echo "Warning: Workspace is on a Windows drive mounted over 9P." >&2
+            echo "  WSL's 9P protocol has known bugs causing spurious ENOENT errors." >&2
+            echo "  For best reliability, move your project to the Linux filesystem:" >&2
+            echo "  e.g., /home/\$USER/projects/ instead of /mnt/c/..." >&2
+            echo "" >&2
+            read -n 1 -s -r -p "Press any key to continue..." >&2
+            echo "" >&2
+            : > "$wsl_mnt_warned" 2>/dev/null || true
+        fi
     fi
 
     sync

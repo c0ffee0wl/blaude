@@ -9,12 +9,13 @@
 | `(.hooks \| .. \| objects \| .command)` | command string | any | Non-blocking hook error on every tool call; the hook enforces nothing. Recursive over the hooks subtree, so new hook events need no change |
 | `.statusLine.command` | command string | any | Status line blank |
 | `.fileSuggestion.command` | command string | any | `@` autocomplete returns nothing |
-| `.subagentStatusLine.command` | command string | any | Subagent rows fall back to the default rendering |
+| `.subagentStatusLine.command` | command string | any | Subagent rows fall back to the default rendering. **Removed upstream in 2.1.323** (key still loads, ignored; gone from the settings reference) — kept for hosts on an older Claude Code, so do not flag it as stale |
 | `.apiKeyHelper` | command string | any | No credential at all |
 | `.awsCredentialExport`, `.awsAuthRefresh` | command string | any | Bedrock auth fails |
 | `.gcpAuthRefresh` | command string | any | Vertex/Agent Platform auth refresh fails once ADC expire |
 | `.processWrapper` | argv prefix (first absolute token is the launcher) | User or managed | Background processes fail to start through the corporate launcher |
 | `.otelHeadersHelper` | command string | any | OTEL export loses its dynamic headers |
+| `.proxyAuthHelper` | command string (**inferred** — named only in the precedence table's "highest-priority source only" row, no `### key` section as of 2.1.327; re-check the shape when one appears) | Managed (highest-priority source) | Presumably proxy authentication fails |
 | `.policyHelper.path` | absolute path | Managed only | **Claude Code refuses to start.** Sharpest of the set |
 | `.sandbox.bwrapPath`, `.sandbox.socatPath` | absolute path | Managed only | Claude Code's own sandbox fails its dependency check / network proxy |
 | `.sandbox.ripgrep.command` | absolute path (object with optional `args`) | User or managed | Sandboxed search tools lose ripgrep. `args` is not read |
