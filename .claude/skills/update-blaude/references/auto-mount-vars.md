@@ -8,8 +8,10 @@ Some env vars point to files or directories that must be bind-mounted into the s
 |---|---|---|
 | `CLAUDE_ENV_FILE` | `--ro-bind` (read-only) | File exists on host |
 | `CLAUDE_CODE_PLUGIN_SEED_DIR` | `--ro-bind` (read-only) | Directory exists on host |
+| `CLAUDE_CODE_PLUGIN_DIRS` | `--ro-bind` (read-only) | Colon-separated list; each entry an existing directory or `.zip`, absolute or `~/`-prefixed (2.1.280) |
+| `ANTHROPIC_CONFIG_DIR` | `--bind` (read-write) | Directory exists on host. Anthropic auth profiles; rw so refreshed tokens persist |
 | `CLAUDE_CODE_PLUGIN_CACHE_DIR` | `--bind` (read-write) | Directory exists on host |
-| `CLAUDE_CODE_DEBUG_LOGS_DIR` | `--bind` (read-write) on parent dir | Set; value is a **file** path (despite the name) — `${VAR%/*}` parent dir bound rw so claude can create the log file |
+| `CLAUDE_CODE_DEBUG_LOGS_DIR` | `--bind` (read-write) on parent dir | Set; value is a **file** path (despite the name) — parent dir bound rw via `_bind_parent_dir` so claude can create the log file; refused for `$HOME`, `/tmp`, runtime dir |
 | `CLAUDE_CODE_CLIENT_CERT` | `--ro-bind` (read-only) | File exists on host |
 | `CLAUDE_CODE_CLIENT_KEY` | `--ro-bind` (read-only) | File exists on host |
 | `CLAUDE_CLIENT_PRESENCE_FILE` | `--ro-bind` (read-only) | File exists on host (Remote Control screen-lock marker, 2.1.181+) |

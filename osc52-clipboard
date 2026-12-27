@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""PTY proxy that intercepts OSC 52 clipboard sequences and copies via xsel/xclip/wl-copy.
+"""PTY proxy that bridges the system clipboard to a program that can't reach it.
 
-All output passes through unchanged, but OSC 52 sequences are additionally
-decoded and sent to the system clipboard. Designed for terminals that don't
+Copy: all output passes through unchanged, but OSC 52 sequences are additionally
+decoded and sent to the system clipboard. Needed for terminals that don't
 support OSC 52 (e.g. VTE-based: Terminator, GNOME Terminal).
+
+Paste (only with OSC52_PASTE_DIR set, as blaude does): Ctrl+V is replaced by a
+bracketed paste of the clipboard. An image is saved to OSC52_PASTE_DIR and its
+path is pasted. The clipboard is read only when the key arrives on the real
+terminal, so the wrapped program cannot trigger a read.
 
 Requires Python 3.9+ (for os.waitstatus_to_exitcode).
 
@@ -13,48 +18,276 @@ import base64
 import fcntl
 import os
 import pty
+import re
 import select
 import shutil
 import signal
 import subprocess
 import sys
 import termios
+import threading
+import time
 import tty
 
 _CLIPBOARD_TIMEOUT = 3       # seconds — prevent terminal freeze on broken clipboard tools
-_MAX_PAYLOAD_SIZE = 1_048_576  # 1 MB cap on buffered OSC 52 payload
+_PROBE_TIMEOUT = 1           # listing the types is instant unless the owner hangs
+_HUNG_COOLDOWN = 10          # after a hang, leave Ctrl+V alone for this long
+_MAX_PAYLOAD_SIZE = 8 * 1024 * 1024  # cap on buffered OSC 52 payload (base64)
 _READ_CHUNK_SIZE = 16384     # bytes per PTY read
 _MAX_OSC_HEADER_LEN = 16     # abandon OSC parse if selector header exceeds this
 _OSC52_PREFIX = b"52;"       # OSC 52 selector field; matched byte-by-byte in _IN_OSC
 _OSC52_DEBUG = os.environ.get("OSC52_DEBUG") == "1"
+_MAX_PENDING_INPUT = 65536   # stop reading the terminal while this much is unsent
+
+
+def _debug(msg):
+    if _OSC52_DEBUG:
+        print(f"osc52-clipboard: {msg}", file=sys.stderr)
 
 
 # --- Clipboard backend detection ---
 
+class _Backend:
+    """Commands of one clipboard tool.
+
+    copy/copy_primary: commands that read the content on stdin and set the
+    CLIPBOARD / the PRIMARY selection.
+    paste/types: print the text / the offered MIME types. image: prefix that
+    prints the clipboard as the MIME type appended to it. None if unsupported.
+    """
+
+    def __init__(self, copy, paste, copy_primary=None, types=None, image=None):
+        self.copy = copy
+        self.copy_primary = copy_primary
+        self.paste = paste
+        self.types = types
+        self.image = image
+
+
 def _detect_clipboard():
-    """Detect available clipboard command. Returns arg list or None."""
+    """Detect the available clipboard tool. Returns a _Backend or None."""
     if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
-        return ["wl-copy"]
+        # Explicit types: wl-copy would guess one from the content and offer PHP,
+        # SQL, TOML, ... only as application/*, which nothing pastes as text; and
+        # wl-paste falls back to any type, i.e. raw image bytes.
+        return _Backend(copy=["wl-copy", "--type", "text/plain"],
+                        copy_primary=["wl-copy", "--primary", "--type", "text/plain"],
+                        paste=["wl-paste", "--no-newline", "--type", "text"],
+                        types=["wl-paste", "--list-types"],
+                        image=["wl-paste", "--type"])
     if os.environ.get("DISPLAY"):
         if shutil.which("xclip"):
-            return ["xclip", "-selection", "clipboard"]
+            clip = ["xclip", "-selection", "clipboard"]
+            return _Backend(copy=clip,
+                            copy_primary=["xclip", "-selection", "primary"],
+                            paste=[*clip, "-o"],
+                            types=[*clip, "-o", "-t", "TARGETS"],
+                            image=[*clip, "-o", "-t"])
         if shutil.which("xsel"):
-            return ["xsel", "--clipboard", "--input"]
+            return _Backend(copy=["xsel", "--clipboard", "--input"],
+                            copy_primary=["xsel", "--primary", "--input"],
+                            paste=["xsel", "--clipboard", "--output"])
     if shutil.which("pbcopy"):
-        return ["pbcopy"]
+        return _Backend(copy=["pbcopy"], paste=["pbpaste"])
     return None
 
 
-def _copy_to_clipboard(payload, clip_cmd):
-    """Decode base64 payload and pipe raw bytes to clipboard tool."""
-    try:
-        # base64.b64decode accepts bytearray; skip UTF-8 decode+encode round-trip.
-        subprocess.run(clip_cmd, input=base64.b64decode(payload), check=False,
-                       timeout=_CLIPBOARD_TIMEOUT,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except (subprocess.SubprocessError, OSError, ValueError) as e:
-        if _OSC52_DEBUG:
-            print(f"osc52-clipboard: copy failed: {e}", file=sys.stderr)
+class _Copier:
+    """Runs clipboard writes on a thread, so a hung tool can't freeze the display.
+
+    Only the newest content per target is kept: a program that floods OSC 52
+    neither piles up processes nor memory.
+    """
+
+    def __init__(self, backend):
+        self.backend = backend
+        self.pending = {}         # target -> base64 payload, oldest first
+        self.wake = threading.Condition()
+        self.closed = False
+        self.thread = None        # started on first use, i.e. after pty.fork()
+
+    def submit(self, selector, payload):
+        """Queue an OSC 52 write. selector names the target: "p" is PRIMARY.
+
+        Anything else sets both, as Claude Code does itself with a display.
+        """
+        if payload == b"?":
+            return  # a query, not a copy; decoding it would clear the clipboard
+        target = "primary" if selector == b"p" and self.backend.copy_primary else "both"
+        with self.wake:
+            self.pending.pop(target, None)
+            self.pending[target] = bytes(payload)
+            self.wake.notify()
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+
+    def close(self):
+        """Finish pending writes; bounded, as each command has a timeout."""
+        with self.wake:
+            self.closed = True
+            self.wake.notify()
+        if self.thread is not None:
+            self.thread.join(2 * _CLIPBOARD_TIMEOUT)
+
+    def _run(self):
+        while True:
+            with self.wake:
+                while not self.pending:
+                    if self.closed:
+                        return
+                    self.wake.wait()
+                target = next(iter(self.pending))
+                payload = self.pending.pop(target)
+            if target == "both":
+                self._write(self.backend.copy, payload)
+            if self.backend.copy_primary:
+                self._write(self.backend.copy_primary, payload)
+
+    @staticmethod
+    def _write(cmd, payload):
+        try:
+            # New session: xclip/xsel/wl-copy stay behind to serve the selection
+            # and would otherwise get SIGHUP when the terminal closes.
+            subprocess.run(cmd, input=base64.b64decode(payload), check=False,
+                           timeout=_CLIPBOARD_TIMEOUT, start_new_session=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (subprocess.SubprocessError, OSError, ValueError) as e:
+            _debug(f"copy failed: {e}")
+
+
+# --- Paste ---
+
+# Formats Claude Code accepts as images, in order of preference.
+_IMAGE_TYPES = {"image/png": "png", "image/jpeg": "jpg",
+                "image/webp": "webp", "image/gif": "gif"}
+_PASTE_START = b"\x1b[200~"
+_PASTE_END = b"\x1b[201~"
+# Bracketed-paste markers, or Ctrl+V as a raw byte, in the kitty protocol
+# (press or no event type; 118 is the key itself or, on a non-Latin layout, its
+# base-layout key — not on Dvorak & co., where that is a different shortcut) or as xterm modifyOtherKeys.
+_INPUT_RE = re.compile(
+    rb"\x1b\[20[01]~|\x16"
+    rb"|\x1b\[(?:118(?::\d*)*|(?:12[89]|1[3-9]\d|[2-9]\d\d|\d{4,}):\d*:118);(\d+)(?::1)?(?:;[\d:]*)?u"
+    rb"|\x1b\[27;(\d+);118~")
+# A key sequence cut off by the end of a read. With a digit it can't be a complete
+# key (unlike a lone ESC), so it can wait for the next read.
+_PARTIAL_KEY_RE = re.compile(rb"\x1b\[\d[\d:;]{0,30}\Z")
+_CTRL = 4
+_LOCK_BITS = 64 | 128        # Caps Lock, Num Lock in the kitty modifier field
+# Control characters a paste must not carry: ESC could end the bracketed paste
+# early and have the rest taken as keystrokes. Tab and CR stay.
+_UNSAFE_PASTE_RE = re.compile(r"[\x00-\x08\x0a-\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+class _Paster:
+    """Replaces Ctrl+V in terminal input with the clipboard content."""
+
+    def __init__(self, backend, directory):
+        self.backend = backend
+        self.directory = directory
+        self.count = 0
+        self.hung_until = 0.0     # time.monotonic() until which not to read
+        self.enabled = False      # program has bracketed paste (DECSET 2004) on
+        self.in_paste = False     # inside a paste made by the terminal itself
+        self.in_tail = b""        # last bytes of either stream, for markers
+        self.out_tail = b""       # that are split across reads
+        self.held = b""           # incomplete key, not forwarded yet
+        try:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        except OSError as e:
+            _debug(f"no image paste: {e}")
+
+    def close(self):
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    def watch_output(self, data):
+        """Track whether the program accepts bracketed paste."""
+        buf = self.out_tail + data
+        on, off = buf.rfind(b"\x1b[?2004h"), buf.rfind(b"\x1b[?2004l")
+        if on != off:
+            self.enabled = on > off
+        self.out_tail = buf[-7:]
+
+    def translate(self, data):
+        """Return terminal input with each Ctrl+V keypress replaced."""
+        buf = self.in_tail + self.held + data
+        sent = len(self.in_tail)  # already forwarded by the previous call
+        out = bytearray()
+        end = 0
+        for m in _INPUT_RE.finditer(buf):
+            end = m.end()
+            token = m.group()
+            if token == _PASTE_START:
+                self.in_paste = True
+            elif token == _PASTE_END:
+                self.in_paste = False
+            elif (self.enabled and not self.in_paste and m.start() >= sent
+                    and self._is_ctrl_v(m)):
+                content = self._clipboard()
+                if content:       # otherwise the program gets the key itself
+                    out += buf[sent:m.start()]
+                    out += _PASTE_START + content + _PASTE_END
+                    sent = end
+        cut = len(buf)
+        if self.enabled and not self.in_paste:
+            partial = _PARTIAL_KEY_RE.search(buf, sent)
+            if partial:
+                cut = partial.start()
+        self.held = buf[cut:]
+        out += buf[sent:cut]
+        self.in_tail = buf[max(end, cut - 5):cut]
+        return bytes(out)
+
+    @staticmethod
+    def _is_ctrl_v(m):
+        mods = m.group(1) or m.group(2)
+        return mods is None or (int(mods) - 1) & ~_LOCK_BITS == _CTRL
+
+    def _clipboard(self):
+        """Clipboard as pasteable bytes: an image's path, else the text."""
+        # Image first: that is what Claude Code does when both are offered.
+        if self.backend.types:
+            offered = self._read(self.backend.types, _PROBE_TIMEOUT)
+            offered = offered.decode("ascii", "replace").split()
+            for mime, ext in _IMAGE_TYPES.items():
+                if mime in offered:
+                    path = self._save(self._read([*self.backend.image, mime]), ext)
+                    return os.fsencode(path) if path else b""
+        text = self._read(self.backend.paste).decode("utf-8", "replace")
+        text = text.replace("\r\n", "\r").replace("\n", "\r")  # as terminals do
+        return _UNSAFE_PASTE_RE.sub("", text).encode()
+
+    def _read(self, cmd, timeout=_CLIPBOARD_TIMEOUT):
+        """Output of a clipboard command; b"" on failure.
+
+        The terminal is frozen meanwhile, so after a hang every read is skipped
+        for a while.
+        """
+        if time.monotonic() < self.hung_until:
+            return b""
+        try:
+            return subprocess.run(cmd, check=True, timeout=timeout,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL).stdout
+        except (subprocess.SubprocessError, OSError) as e:
+            _debug(f"paste failed: {e}")
+            if isinstance(e, subprocess.TimeoutExpired):
+                self.hung_until = time.monotonic() + _HUNG_COOLDOWN
+            return b""
+
+    def _save(self, image, ext):
+        if not image:
+            return None
+        self.count += 1
+        path = os.path.join(self.directory, f"clipboard-{self.count}.{ext}")
+        try:
+            with open(path, "wb") as f:
+                f.write(image)
+        except OSError as e:
+            _debug(f"saving image failed: {e}")
+            return None
+        return path
 
 
 # --- OSC 52 state machine scanner ---
@@ -67,26 +300,24 @@ _PAYLOAD_ESC = 4  # ESC seen inside payload — could be ST terminator or broken
 
 
 class _OSC52Scanner:
-    """Scans byte stream for OSC 52 sequences. Observe-only — never modifies data."""
+    """Scans byte stream for OSC 52 sequences. Observe-only — never modifies data.
 
-    __slots__ = ("state", "buf", "clip_cmd")
+    Calls on_copy(selector, base64_payload) for each complete sequence."""
 
-    def __init__(self, clip_cmd):
+    __slots__ = ("state", "buf", "selector", "on_copy")
+
+    def __init__(self, on_copy):
         self.state = _PASSTHROUGH
         self.buf = bytearray()
-        self.clip_cmd = clip_cmd
+        self.selector = b""
+        self.on_copy = on_copy
 
     def feed(self, data):
-        # No separate fast path: _scan's PASSTHROUGH branch already skips a
-        # chunk with no OSC introducer in one C-level find.
-        self._scan(data, 0)
-
-    def _scan(self, data, i):
         # Localise hot attributes: Python attribute lookups are relatively expensive
         # compared with C-level bytes/bytearray ops. Write back before every exit.
         state = self.state
         buf = self.buf
-        n = len(data)
+        i, n = 0, len(data)
         while i < n:
             # Payload is the hot path: base64 clipboard content can be large.
             # Use bytes.find() (C-level) to skip to the next terminator byte.
@@ -110,12 +341,11 @@ class _OSC52Scanner:
                     buf.extend(memoryview(data)[i:j])
                 i = j
                 if i >= n:
-                    self.state = state
-                    return
+                    break
                 b = data[i]
                 i += 1
                 if b == 0x07:
-                    _copy_to_clipboard(buf, self.clip_cmd)
+                    self.on_copy(self.selector, buf)
                     state = _PASSTHROUGH
                     buf.clear()
                 else:  # 0x1B
@@ -155,18 +385,18 @@ class _OSC52Scanner:
                         state = _PASSTHROUGH
                         buf.clear()
                 elif b == 0x3B:  # ';' ends the selector field; payload begins
+                    self.selector = bytes(buf[3:-1])
                     buf.clear()
                     state = _IN_PAYLOAD
-                elif b == 0x07 or (b == 0x5C and bl >= 2 and buf[-2] == 0x1B):
-                    # BEL or ST (ESC \) terminates an aborted OSC header
-                    state = _PASSTHROUGH
-                    buf.clear()
-                elif bl > _MAX_OSC_HEADER_LEN:
+                elif b == 0x07 or bl > _MAX_OSC_HEADER_LEN or buf[-2:] == b"\x1b\\":
+                    # Ended by BEL or ST (ESC \) without a payload, or too long
                     state = _PASSTHROUGH
                     buf.clear()
             elif state == _PAYLOAD_ESC:
+                if b == 0x1B:  # ESC doubled by tmux passthrough: ESC ESC \
+                    continue
                 if b == 0x5C:  # '\\' — ST terminator (ESC + backslash)
-                    _copy_to_clipboard(buf, self.clip_cmd)
+                    self.on_copy(self.selector, buf)
                     state = _PASSTHROUGH
                 elif b == 0x5D:  # ']' — new OSC starting
                     state = _IN_OSC
@@ -179,6 +409,10 @@ class _OSC52Scanner:
 def _exec(argv):
     """execvp, or exit 127. os._exit, not sys.exit: this also runs in the
     pty.fork child, which must never unwind into the parent's code."""
+    # Python ignores these, and an ignored signal survives exec: every pipeline
+    # in the sandbox (`yes | head`) would see EPIPE errors instead of ending.
+    for sig in (signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(sig, signal.SIG_DFL)
     try:
         os.execvp(argv[0], argv)
     except OSError as e:
@@ -189,11 +423,23 @@ def _exec(argv):
 # --- PTY proxy with SIGWINCH support ---
 
 
-def _proxy(argv, master_read):
+def _write_all(fd, data):
+    """os.write may stop short when a signal (SIGWINCH) interrupts it."""
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def _proxy(argv, on_output, on_input):
     """Spawn a child in a PTY with bidirectional I/O relay and SIGWINCH forwarding.
-    Returns the child's exit code."""
+    on_output observes the child's output; on_input returns the terminal input
+    to forward. Returns the child's exit code."""
+    # Keep a redirected stderr (`blaude -p x 2>log`) out of the PTY.
+    stderr_fd = None if os.isatty(2) else os.dup(2)
     child_pid, master_fd = pty.fork()
     if child_pid == 0:
+        if stderr_fd is not None:
+            os.dup2(stderr_fd, 2)
         _exec(argv)
 
     try:
@@ -210,54 +456,62 @@ def _proxy(argv, master_read):
         _copy_winsize()
         signal.signal(signal.SIGWINCH, lambda *_: _copy_winsize())
 
-        # Mark restore=True as soon as tcgetattr succeeds — even if setraw
-        # later fails, we still want to restore the captured attrs on exit
-        # (setraw may have half-modified the terminal before raising).
-        restore = False
+        old_attrs = None
         try:
             old_attrs = termios.tcgetattr(real_stdin)
-            restore = True
+            tty.setraw(real_stdin)  # may fail half-way; old_attrs is restored anyway
         except termios.error:
             pass
-        if restore:
-            try:
-                tty.setraw(real_stdin)
-            except termios.error:
-                pass
 
         try:
-            fds = [real_stdin, master_fd]
-            while fds:
-                try:
-                    rlist, _, _ = select.select(fds, [], [])
-                except InterruptedError:
-                    continue  # SIGWINCH interrupts select — just retry
+            # Input is queued and written only when the PTY accepts it. A
+            # blocking write of a large paste deadlocks: the child stops reading
+            # while its own output waits for us to drain it.
+            os.set_blocking(master_fd, False)
+            pending = bytearray()
+            stdin_open = True
+            while True:
+                fds = [master_fd]
+                if stdin_open and len(pending) < _MAX_PENDING_INPUT:
+                    fds.append(real_stdin)
+                rlist, wlist, _ = select.select(
+                    fds, [master_fd] if pending else [], [])
 
                 if master_fd in rlist:
                     try:
-                        data = master_read(master_fd)
+                        data = os.read(master_fd, _READ_CHUNK_SIZE)
+                    except BlockingIOError:
+                        continue
                     except OSError:
                         break
                     if not data:
                         break
-                    os.write(real_stdout, data)
+                    on_output(data)
+                    _write_all(real_stdout, data)
+
+                if wlist:
+                    try:
+                        del pending[:os.write(master_fd, pending)]
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        break
 
                 if real_stdin in rlist:
                     try:
                         data = os.read(real_stdin, _READ_CHUNK_SIZE)
                     except OSError:
-                        fds.remove(real_stdin)
-                        continue
-                    if not data:
-                        fds.remove(real_stdin)
+                        data = b""
+                    if data:
+                        pending += on_input(data)
                     else:
-                        try:
-                            os.write(master_fd, data)
-                        except OSError:
-                            break
+                        stdin_open = False
         finally:
-            if restore:
-                termios.tcsetattr(real_stdin, termios.TCSAFLUSH, old_attrs)
+            if old_attrs is not None:
+                try:
+                    termios.tcsetattr(real_stdin, termios.TCSAFLUSH, old_attrs)
+                except termios.error:
+                    pass  # terminal is gone (SIGHUP)
     finally:
         # Restore SIGWINCH before closing master_fd — the handler dereferences
         # master_fd, and a late signal after close could hit a reused fd.
@@ -265,7 +519,8 @@ def _proxy(argv, master_read):
         os.close(master_fd)
 
     _, status = os.waitpid(child_pid, 0)
-    return os.waitstatus_to_exitcode(status)
+    code = os.waitstatus_to_exitcode(status)
+    return code if code >= 0 else 128 - code  # killed by a signal, as shells report it
 
 
 # --- Main ---
@@ -275,25 +530,56 @@ def main():
         print(f"Usage: {sys.argv[0]} <command> [args...]", file=sys.stderr)
         sys.exit(1)
 
+    argv = sys.argv[1:]
+    paste_dir = os.environ.pop("OSC52_PASTE_DIR", None)
+
     if os.environ.get("OSC52_NO_CLIPBOARD") == "1":
-        _exec(sys.argv[1:])
+        _exec(argv)
 
-    clip_cmd = _detect_clipboard()
-    if clip_cmd is None:
-        # Silent fallthrough: blaude auto-activates this wrapper whenever it's on
-        # disk, so a missing clipboard tool is the norm on headless systems.
-        if _OSC52_DEBUG:
-            print("osc52-clipboard: no clipboard tool found (need xclip, xsel, or wl-copy)", file=sys.stderr)
-        _exec(sys.argv[1:])
+    # Piped or redirected (`echo hi | blaude`, `blaude -p x > file`): a PTY would
+    # hide the EOF on stdin and turn every newline of the output into CRLF.
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        _exec(argv)
 
-    scanner = _OSC52Scanner(clip_cmd)
+    backend = _detect_clipboard()
+    if backend is None:
+        # blaude activates this wrapper whenever it's on disk, so stay silent on
+        # headless systems. With a display, the user expects a clipboard: say so.
+        if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+            print("osc52-clipboard: no clipboard tool found, copy and paste are limited; "
+                  "install xclip (X11) or wl-clipboard (Wayland)", file=sys.stderr)
+        else:
+            _debug("no DISPLAY or WAYLAND_DISPLAY, clipboard bridge is off")
+        _exec(argv)
 
-    def master_read(fd):
-        data = os.read(fd, _READ_CHUNK_SIZE)
-        scanner.feed(data)
-        return data
+    copier = _Copier(backend)
+    scanner = _OSC52Scanner(copier.submit)
+    on_output, on_input = scanner.feed, lambda data: data
+    paster = None
+    if paste_dir:
+        paster = _Paster(backend, paste_dir)
+        on_input = paster.translate
 
-    sys.exit(_proxy(sys.argv[1:], master_read))
+        def on_output(data):
+            scanner.feed(data)
+            paster.watch_output(data)
+
+    # Unwind on a closed terminal or kill, so the cleanup below still runs. Once:
+    # a closing terminal often sends SIGHUP twice, which would abort the cleanup.
+    def on_kill(signum, _frame):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGHUP, on_kill)
+    signal.signal(signal.SIGTERM, on_kill)
+    try:
+        code = _proxy(argv, on_output, on_input)
+    finally:
+        copier.close()
+        if paster:
+            paster.close()
+    sys.exit(code)
 
 
 if __name__ == "__main__":

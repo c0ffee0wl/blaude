@@ -14,16 +14,15 @@ BLAUDE="${1:-blaude}"
 ff_vars=$(sed -n 's/^_feature_flag_kill_vars=(\(.*\))$/\1/p' "$BLAUDE")
 expand_ff() { sed "s/\"\${_feature_flag_kill_vars\[@\][^\"]*\"/$ff_vars/g"; }
 
+# Names in every `<array>=(` / `<array>+=(` block (the KEY part of KEY=VALUE),
+# including conditional `+=` lines.
+array_names() {
+  awk -v a="$1" '$0 ~ a"\\+?=\\("{f=1} f{print} f&&/\)/{f=0}' "$BLAUDE" \
+    | grep -v '^\s*#' | expand_ff | grep -oE '\b[A-Z][A-Z0-9_]+\b' | sort -u
+}
+
 echo "=== HARDCODED (forced via _hardcoded_env_vars KEY=VALUE pairs) ==="
-# Stored as KEY=VALUE pairs; extract the KEY part only. Reads the conditional
-# `+=` lines too (the feature-flag kill switches are appended outside Remote
-# Control mode, via the shared array, without a literal `=`).
-awk '/_hardcoded_env_vars\+?=\(/{f=1} f{print} f&&/\)/{f=0}' "$BLAUDE" \
-  | grep -v '^\s*#' \
-  | { grep -oE '[A-Z_][A-Z0-9_]*=|_feature_flag_kill_vars\[@\]' || true; } \
-  | sed "s/_feature_flag_kill_vars\[@\]/$ff_vars/" \
-  | tr ' =' '\n\n' | grep . \
-  | sort -u
+array_names _hardcoded_env_vars
 
 echo ""
 echo "=== PASSTHROUGH (claude_env_vars array) ==="
@@ -38,11 +37,7 @@ sed -n '/^claude_env_vars=(/,/^)/{//!p}' "$BLAUDE" \
 
 echo ""
 echo "=== FORCE-UNSET (_hardcoded_unsetenv_vars, incl. RC-mode conditionals) ==="
-awk '/_hardcoded_unsetenv_vars\+?=\(/{f=1} f{print} f&&/\)/{f=0}' "$BLAUDE" \
-  | grep -v '^\s*#' \
-  | expand_ff \
-  | grep -oE '\b[A-Z][A-Z0-9_]+\b' \
-  | sort -u
+array_names _hardcoded_unsetenv_vars
 
 echo ""
 echo "=== AUTO-MOUNTED FILE/PATH VARS ==="
@@ -55,7 +50,7 @@ echo "=== AUTO-MOUNTED FILE/PATH VARS ==="
   grep -oE '_bind_env_path +[A-Z][A-Z0-9_]+' "$BLAUDE" | grep -oE '[A-Z][A-Z0-9_]+' || true
   awk '/^for var in/{blk=""; f=1} f{blk=blk" "$0} f&&/^done/{f=0; if (blk ~ /_bind_env_path/) print blk}' "$BLAUDE" \
     | grep -oE '\b[A-Z][A-Z0-9_]+\b' || true
-  grep -oE '(_bind_if_exists|<<<) +"\$\{?[A-Z][A-Z0-9_]+' "$BLAUDE" | grep -oE '[A-Z][A-Z0-9_]+$' || true
+  grep -oE '(_bind_if_exists|_bind_parent_dir|<<<) +"\$\{?[A-Z][A-Z0-9_]+' "$BLAUDE" | grep -oE '[A-Z][A-Z0-9_]+$' || true
 } | grep -vE '^(HOME|UID)$' | sort -u
 
 echo ""

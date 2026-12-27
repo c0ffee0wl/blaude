@@ -76,6 +76,7 @@ APPARMOR
 fi
 
 current_dir=$PWD
+_real_home=$(readlink -f "$HOME")
 dir_name="${current_dir##*/}"
 _host_uid=$EUID
 _host_gid=${GROUPS[0]}
@@ -249,6 +250,7 @@ while [[ $# -gt 0 ]]; do
             # shifts nothing and returns 1, so $1 would stay put and the loop
             # would spin forever.
             [[ $# -ge 2 ]] || { echo "Error: $1 requires a value" >&2; exit 1; }
+            [[ "$1" != --env || "$2" == ?*=* ]] || { echo "Error: --env expects KEY=VALUE, got '$2'" >&2; exit 1; }
             if [[ "$1" == --env ]]; then env_args+=("$2"); else mount_args+=("$2"); fi
             shift 2
             ;;
@@ -277,6 +279,12 @@ while [[ $# -gt 0 ]]; do
             chic_mode=true; shift ;;
         --no-clipboard) no_clipboard=true; shift ;;
         *)
+            # From `--` or a claude subcommand with options of its own (`mcp add
+            # --env K=V -- cmd --debug`), nothing further is blaude's to consume.
+            if [[ "$1" == -- || ( ${#command_args[@]} -eq 0 && "$1" =~ ^(mcp|plugin)$ ) ]]; then
+                command_args+=("$@")
+                break
+            fi
             command_args+=("$1")
             shift
             ;;
@@ -318,12 +326,7 @@ fi
 config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 required_flags='{"hasCompletedOnboarding": true, "bypassPermissionsModeAccepted": true}'
 
-have_jq=""  # lazy: probed by whichever of merge_config_flags /
-            # _mount_managed_config_paths needs jq first
-_have_jq() {
-    [[ -n "$have_jq" ]] || { command -v jq &>/dev/null && have_jq=true || have_jq=false; }
-    [[ "$have_jq" == true ]]
-}
+_have_jq() { command -v jq &>/dev/null; }
 
 merge_config_flags() {
     local file="$1" dir="${1%/*}"
@@ -474,7 +477,53 @@ _bind_if_exists() {
         bind|ro-bind) ;;
         *) echo "_bind_if_exists: invalid mode '$mode'" >&2; exit 1 ;;
     esac
+    if [[ "$allow_protected_writes" != true ]] && _agent_writable "$path"; then
+        # A sandboxed session could have planted a symlink on the way there, to
+        # have this launch mount what it points to.
+        local real
+        real=$(readlink -f "$path")
+        if ! _agent_writable "$real"; then
+            echo "Warning: not mounting $path: it is a symlink out of a sandbox-writable directory (to $real)." >&2
+            return 1
+        fi
+        path="$real"
+    elif [[ -L "$path" ]]; then
+        # If the link is already visible in the sandbox, provide its target
+        # instead: recent bwrap refuses to mount onto a symlink.
+        _mount_state "$path"
+        [[ -n "$_MOUNT_STATE" ]] && path=$(readlink -f "$path")
+    fi
     bwrap_args+=(--"$mode" "$path" "$path")
+    [[ "$mode" == bind ]] && _rw_roots+=("$path")
+    return 0
+}
+# Set _MOUNT_STATE to how the mounts so far show host path $1 at that same path:
+# "rw", "ro" (also write-discarding overlays), or "" when hidden.
+_mount_state() {
+    local i src dst state
+    _MOUNT_STATE=""
+    for ((i = 0; i < ${#bwrap_args[@]}; i++)); do
+        case "${bwrap_args[i]}" in
+            --bind)                  src=${bwrap_args[i+1]} dst=${bwrap_args[i+2]} state=rw ;;
+            --ro-bind|--ro-bind-try) src=${bwrap_args[i+1]} dst=${bwrap_args[i+2]} state=ro ;;
+            --tmp-overlay)           src=${bwrap_args[i-1]} dst=${bwrap_args[i+1]} state=ro ;;
+            --tmpfs)                 src="" dst=${bwrap_args[i+1]} state="" ;;
+            *) continue ;;
+        esac
+        [[ "$1/" == "$dst"/* ]] || continue
+        if [[ "$src" == "$dst" ]]; then _MOUNT_STATE=$state; else _MOUNT_STATE=""; fi
+    done
+}
+# Host paths a sandboxed session can write below: the workspace, plus every
+# read-write mount as it is added.
+_rw_roots=()
+[[ "$tmp_mode" != true ]] && _rw_roots+=("$current_dir")
+_agent_writable() {
+    local root
+    for root in "${_rw_roots[@]}"; do
+        [[ "$1/" == "$root"/* ]] && return 0
+    done
+    return 1
 }
 # Ensure directory exists (creating if needed), then bind-mount it read-write
 # at its own location (every caller needs rw persistence).
@@ -482,8 +531,11 @@ _ensure_and_bind() {
     [[ -d "$1" ]] || mkdir -p "$1" 2>/dev/null
     _bind_if_exists "$1" d bind
 }
-# File counterpart: create empty if missing, then bind read-write.
+# File counterpart: create empty if missing, then bind read-write. Never through a
+# symlink: in an npm-linked package the sandbox could have planted one, and `: >`
+# would create its target on the host.
 _ensure_file_and_bind() {
+    [[ -L "$1" ]] && return 1
     [[ -f "$1" ]] || : > "$1" 2>/dev/null
     _bind_if_exists "$1" f bind
 }
@@ -531,14 +583,15 @@ _overlay_or_bind() {
 }
 _dbg() { [[ "$debug" == true ]] && echo "$@" >&2; }
 
-# Refuse $HOME as mount target or workspace unless --allow-protected-writes.
+# Refuse $HOME, or a directory above it, as mount target or workspace unless
+# --allow-protected-writes.
 # action: short verb-phrase inserted into the error message ("mount ...",
 # "sandbox home directory as workspace", etc.). extra: optional extra hint line
 # (defaults to "Use --allow-protected-writes to override.").
 _reject_if_home() {
     local resolved="$1" action="$2" extra="${3:-Use --allow-protected-writes to override.}"
     [[ "$allow_protected_writes" == true ]] && return
-    [[ "$resolved" != "$HOME" ]] && return
+    [[ "$_real_home/" == "${resolved%/}/"* ]] || return 0
     echo "Error: Refusing to $action." >&2
     echo "  $extra" >&2
     exit 1
@@ -619,7 +672,7 @@ resolv_symlink_target=""
 resolv_fd=""
 _setup_resolv() {
     [[ -L /etc/resolv.conf ]] || return
-    # readlink (no -f): need the raw link target to distinguish absolute vs relative.
+    # readlink (no -f): need the first hop, which is where the link points in-sandbox.
     local resolv_target content
     resolv_target=$(readlink /etc/resolv.conf)
     # -r first so a dangling symlink returns quietly: no 2>/dev/null on the read,
@@ -638,8 +691,11 @@ _setup_resolv() {
     # fd scrubbing) passes it through as well.
     # \n restores the trailing newline $(<...) strips.
     exec {resolv_fd}< <(printf '%s\n' "$content") || { resolv_fd=""; return; }
-    # Absolute symlink - create target path after --tmpfs /run is added below
-    [[ "$resolv_target" == /* ]] && resolv_symlink_target="$resolv_target"
+    # The target path is created after --tmpfs /run below. Relative links (Ubuntu's
+    # ../run/systemd/...) are relative to /etc; mounting onto the link itself is
+    # not an option, recent bwrap refuses that.
+    [[ "$resolv_target" == /* ]] || resolv_target=$(realpath -ms "/etc/$resolv_target")
+    resolv_symlink_target="$resolv_target"
 }
 _setup_resolv
 bwrap_args+=(--ro-bind /etc /etc)
@@ -658,6 +714,7 @@ if [[ "$clear_tmp_mode" == true ]]; then
     bwrap_args+=(--tmpfs /tmp)
 else
     bwrap_args+=(--bind /tmp /tmp)
+    _rw_roots+=(/tmp)
     # The host bind also exposes /tmp's IPC endpoints, which are reachable
     # because the sandbox runs as the same uid that owns them. A live tmux
     # server's socket is the sharpest: `tmux send-keys` types into a host shell,
@@ -670,6 +727,10 @@ else
     # Only-if-present is load-bearing: --tmpfs on a missing path makes bwrap
     # create the mountpoint, and under a host-bound /tmp that is a real host dir.
     #
+    # X servers usually also listen on an *abstract* socket (@/tmp/.X11-unix/X0),
+    # which belongs to the network namespace and which no mount can shadow. There
+    # only X's own access control (and --no-network) stands in the way.
+    #
     # Two gaps this deliberately does not close (--clear-tmp is the complete
     # answer): bare socket *files* at the /tmp root — /tmp/.s.PGSQL.5432,
     # /tmp/mysql.sock — can't be shadowed by a tmpfs without covering /tmp
@@ -677,8 +738,11 @@ else
     # mid-session, unshadowed.
     if [[ "$allow_protected_writes" != true ]]; then
         for _tmp_sock in /tmp/.X11-unix /tmp/.ICE-unix /tmp/.XIM-unix /tmp/.font-unix \
-                         /tmp/tmux-* /tmp/ssh-* /tmp/dbus-*; do
-            [[ -d "$_tmp_sock" ]] && bwrap_args+=(--tmpfs "$_tmp_sock")
+                         /tmp/tmux-* /tmp/zellij-* /tmp/screens /tmp/uscreens /tmp/emacs[0-9]* \
+                         /tmp/ssh-* /tmp/dbus-*; do
+            # Not symlinks: bwrap refuses to mount onto one, so a planted link
+            # would block every launch.
+            [[ -d "$_tmp_sock" && ! -L "$_tmp_sock" ]] && bwrap_args+=(--tmpfs "$_tmp_sock")
         done
         unset _tmp_sock
     fi
@@ -716,9 +780,6 @@ if [[ -n "$resolv_symlink_target" ]]; then
     # Create the symlink target directory and mount our content there
     bwrap_args+=(--dir "${resolv_symlink_target%/*}")
     bwrap_args+=(--ro-bind-data "$resolv_fd" "$resolv_symlink_target")
-elif [[ -n "$resolv_fd" ]]; then
-    # Relative symlink case - bind mount over /etc/resolv.conf
-    bwrap_args+=(--ro-bind-data "$resolv_fd" /etc/resolv.conf)
 fi
 
 # Handle custom temp directory if CLAUDE_CODE_TMPDIR is set
@@ -959,7 +1020,7 @@ fi
 # before it can run at all, so a plain ro-bind broke it outright.
 corepack_home="${COREPACK_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/node/corepack}"
 _overlay_or_bind "$corepack_home" ro-bind
-# yarn classic global bins (globals in ~/.config/yarn, already rw-mounted).
+# yarn classic global bins (globals in ~/.config/yarn, under the ~/.config overlay).
 _overlay_or_bind "$HOME/.yarn" ro-bind
 
 _mount_host_bin "$HOME/.cargo/bin" host-cargo-bin
@@ -1029,7 +1090,7 @@ _overlay_or_bind "$HOME/.config" bind
 # than making this protection depend on another feature's availability.
 if [[ "$allow_protected_writes" != true && -d "$HOME/.config" ]]; then
     if [[ -d "$HOME/.config/git" ]]; then
-        bwrap_args+=(--ro-bind "$HOME/.config/git" "$HOME/.config/git")
+        _bind_if_exists "$HOME/.config/git" d ro-bind
     else
         bwrap_args+=(--tmpfs "$HOME/.config/git")
     fi
@@ -1087,12 +1148,26 @@ fi
 # kind: as for _bind_if_exists; mode: ro-bind or bind
 _bind_env_path() { _bind_if_exists "${!1:-}" "$2" "$3"; }
 
+# Read-write bind of the directory holding <path>. Fails without binding when that
+# directory is one the sandbox deliberately shadows as a whole ($HOME or above,
+# /tmp, a user's runtime dir with D-Bus and Wayland) or holds credentials.
+_bind_parent_dir() {
+    local parent="${1%/*}" real
+    real=$(readlink -f "${parent:-/}" 2>/dev/null) || return 1
+    [[ "$_real_home/" == "${real%/}/"* || "$real" == /tmp ||
+       "$real/" == "$_real_home"/.ssh/* || "$real/" == "$_real_home"/.gnupg/* ||
+       "$real/" == "$_real_home"/.aws/* ||
+       "$real" == "${XDG_RUNTIME_DIR:-/run/user/$_host_uid}" || "$real" == "/run/user/$_host_uid" ]] && return 1
+    _bind_if_exists "$parent" d bind
+}
+
 # Add --setenv VAR=<host value> to bwrap_args iff VAR is set and non-empty.
 _setenv_if_set() { [[ -n "${!1:-}" ]] && bwrap_args+=(--setenv "$1" "${!1}"); }
 # Emit --setenv for each KEY=VALUE argument.
 _setenv_pairs() { local kv; for kv; do bwrap_args+=(--setenv "${kv%%=*}" "${kv#*=}"); done; }
 
-# Git mode: mount git config, GPG agent socket dir, and pass GitHub tokens
+# Git mode: mount git config and GPG agent socket dir. The GitHub tokens are passed
+# in the env section: a --setenv this early would be wiped by --clearenv.
 if [[ "$git_mode" == true ]]; then
     _bind_if_exists "$HOME/.gitconfig" f ro-bind
     _bind_if_exists "$HOME/.git-credentials" f ro-bind
@@ -1104,10 +1179,6 @@ if [[ "$git_mode" == true ]]; then
     fi
     # GNUPGHOME may point to a non-default keyring location — mount read-only.
     _bind_env_path GNUPGHOME d ro-bind
-    # GitHub tokens (for gh CLI, git push/pull, MCP servers)
-    for var in GH_TOKEN GITHUB_TOKEN; do
-        _setenv_if_set "$var"
-    done
 fi
 
 # SSH mode: mount SSH keys and forward SSH agent
@@ -1118,7 +1189,12 @@ if [[ "$ssh_mode" == true ]]; then
     # (e.g. after `systemctl --user restart ssh-agent`) stays visible.
     if [[ -n "${SSH_AUTH_SOCK:-}" && -S "$SSH_AUTH_SOCK" ]]; then
         ssh_agent_ok=true
-        _bind_if_exists "${SSH_AUTH_SOCK%/*}" d bind
+        # Often a stable symlink (tmux setups) to a socket in /tmp/ssh-*, which is
+        # shadowed: use the real one, in the sandbox's environment too.
+        SSH_AUTH_SOCK=$(readlink -f "$SSH_AUTH_SOCK")
+        # A socket directly in $HOME, ~/.ssh, /tmp or the runtime dir is bound
+        # alone, at the price of losing the agent when it restarts.
+        _bind_parent_dir "$SSH_AUTH_SOCK" || _bind_if_exists "$SSH_AUTH_SOCK" s bind
     fi
 fi
 
@@ -1153,7 +1229,14 @@ for var in CLAUDE_ENV_FILE CLAUDE_CODE_CLIENT_CERT CLAUDE_CODE_CLIENT_KEY \
            OTEL_EXPORTER_OTLP_CLIENT_KEY OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE \
            OTEL_EXPORTER_OTLP_CERTIFICATE \
            OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY \
-           OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE; do
+           OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE \
+           OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE \
+           OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY \
+           OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE \
+           OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE \
+           OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY \
+           OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE \
+           OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE; do
     _bind_env_path "$var" f ro-bind
 done
 
@@ -1163,10 +1246,12 @@ _bind_env_path CLAUDE_SKILL_DIR d ro-bind
 # Directories — read-write. The *_DIR overrides below default under ~/.claude
 # (already mounted); the explicit bind only matters when one is pointed at a
 # custom host path — bind it rw so claude can persist there. Bind-if-exists,
-# matching the other claude-managed dirs.
+# matching the other claude-managed dirs. ANTHROPIC_CONFIG_DIR (Anthropic auth
+# profiles, default ~/.config/anthropic) is rw so refreshed tokens persist.
 for var in CLAUDE_CODE_PLUGIN_CACHE_DIR CLAUDE_PLUGIN_DATA \
            CLAUDE_CODE_WORKSPACE_DIR CLAUDE_LOGS_DIR CLAUDE_MCP_STDERR_LOG_DIR \
-           CLAUDE_SESSION_METADATA_DIR CLAUDE_CODE_WORKSPACE_STATE_DIR; do
+           CLAUDE_SESSION_METADATA_DIR CLAUDE_CODE_WORKSPACE_STATE_DIR \
+           ANTHROPIC_CONFIG_DIR; do
     _bind_env_path "$var" d bind
 done
 
@@ -1174,7 +1259,10 @@ done
 # file, default ~/.claude/debug/<session-id>.txt). The file won't exist yet,
 # so bind its parent directory read-write to let claude create it. Binding
 # the value itself as a directory would silently skip a custom file path.
-_bind_if_exists "${CLAUDE_CODE_DEBUG_LOGS_DIR%/*}" d bind
+if [[ "${CLAUDE_CODE_DEBUG_LOGS_DIR:-}" == /* ]] && ! _bind_parent_dir "$CLAUDE_CODE_DEBUG_LOGS_DIR"; then
+    echo "Warning: not mounting the directory of CLAUDE_CODE_DEBUG_LOGS_DIR ($CLAUDE_CODE_DEBUG_LOGS_DIR):" >&2
+    echo "  it is missing or too broad to expose. Put the log in its own subdirectory." >&2
+fi
 
 # CLAUDE_CODE_PLUGIN_SEED_DIR: colon-separated list of directories (Claude Code 2.1.79+)
 if [[ -n "${CLAUDE_CODE_PLUGIN_SEED_DIR:-}" ]]; then
@@ -1183,6 +1271,19 @@ if [[ -n "${CLAUDE_CODE_PLUGIN_SEED_DIR:-}" ]]; then
         _bind_if_exists "$_seed_dir" d ro-bind
     done
     unset _seed_dirs _seed_dir
+fi
+
+# CLAUDE_CODE_PLUGIN_DIRS (2.1.280): colon-separated --plugin-dir equivalents. Each
+# is a directory or a .zip, absolute or ~-prefixed; claude skips relative paths.
+if [[ -n "${CLAUDE_CODE_PLUGIN_DIRS:-}" ]]; then
+    IFS=':' read -ra _plugin_dirs <<< "$CLAUDE_CODE_PLUGIN_DIRS"
+    for _plugin_dir in "${_plugin_dirs[@]}"; do
+        [[ "$_plugin_dir" == "~/"* ]] && _plugin_dir="$HOME/${_plugin_dir:2}"
+        [[ "$_plugin_dir" == /* ]] || continue
+        _bind_if_exists "$_plugin_dir" d ro-bind
+        _bind_if_exists "$_plugin_dir" f ro-bind
+    done
+    unset _plugin_dirs _plugin_dir
 fi
 
 # Launcher/wrapper executables. Both vars hold an argv *prefix* (e.g.
@@ -1241,7 +1342,9 @@ _bind_managed_dir() {
 # sits under /opt, which the empty `--dir /opt` shadows. bash exits 127, Claude
 # Code treats a non-2 exit as a *non-blocking* hook error, and the guard prints an
 # error on every tool call while enforcing nothing. apiKeyHelper fails louder but
-# just as fatally: a dangling helper means no credential at all. policyHelper.path
+# just as fatally: a dangling helper means no credential at all, and a dangling
+# customHeadersHelper (2.1.341) sends requests without the gateway's token header.
+# policyHelper.path
 # fails hardest: Claude Code runs it before the first prompt and *refuses to
 # start* without it, so blaude does not launch at all. The
 # sandbox.{bwrapPath,socatPath,ripgrep.command} binaries are the same shape (the
@@ -1324,6 +1427,7 @@ _mount_managed_config_paths() {
                          .awsCredentialExport?, .awsAuthRefresh?,
                          .gcpAuthRefresh?, .processWrapper?,
                          .otelHeadersHelper?, .proxyAuthHelper?,
+                         .customHeadersHelper?,
                          .policyHelper?.path?,
                          .sandbox?.bwrapPath?, .sandbox?.socatPath?,
                          .sandbox?.ripgrep?.command?,
@@ -1367,6 +1471,7 @@ for mount_spec in "${mount_args[@]}"; do
     fi
 
     bwrap_args+=(--"$mount_mode" "$host_path" "$host_path")
+    [[ "$mount_mode" == bind ]] && _rw_roots+=("$host_path")
 done
 
 if [[ "$tmp_mode" == true ]]; then
@@ -1426,6 +1531,14 @@ else
             [[ -n "$resolved_workspace" ]] || return 1   # fail closed: no root, no bind
             [[ -L "$1" ]] && \
                 { echo "Warning: protected path ${1#"$current_dir"/} is a symlink — cannot protect it." >&2; return 1; }
+            # Forkless fast path: with no symlink between the workspace root and
+            # the leaf (checked above), the path can only resolve inside. Saves a
+            # readlink per path, i.e. most of the launch time with many submodules.
+            real=${1%/*}
+            while [[ -n "$real" && "$real" != "$current_dir" && ! -L "$real" ]]; do
+                real=${real%/*}
+            done
+            [[ "$real" == "$current_dir" ]] && return 0
             real=$(readlink -f "$1" 2>/dev/null) || return 1
             [[ "$real" == "$resolved_workspace" || "$real" == "$resolved_workspace"/* ]] && return 0
             _dbg "Skipping protection for $1 (resolves to $real, outside workspace)"
@@ -1437,6 +1550,10 @@ else
         else
             _protect_dir() { _protect_file "$@"; }
         fi
+        # Bind a directory onto itself. A mountpoint can't be renamed, whereas a plain
+        # parent can: `mv .git x; mkdir .git; cp -r x/. .git` would leave the
+        # guarded children behind and put a writable config in their place.
+        _pin_dir() { _protected_src_ok "$1" && bwrap_args+=(--bind "$1" "$2"); }
         # Protection strategy for a single gitdir: protect config + hooks/
         # individually when hooks/ exists; otherwise overlay the whole gitdir to
         # prevent hooks/ creation (also covers config).
@@ -1444,6 +1561,7 @@ else
         # everything beneath it is already covered.
         _protect_gitdir() {
             if [[ -d "$1/hooks" ]]; then
+                _pin_dir "$1" "$2"
                 [[ -f "$1/config" ]] && _protect_file "$1/config" "$2/config"
                 _protect_dir "$1/hooks" "$2/hooks"
                 return 0
@@ -1482,6 +1600,7 @@ else
         # is then acyclic, keeping the recursion terminating.
         _protect_submodule_gitdirs() {
             local d name
+            _pin_dir "$1" "$2"
             for d in "$1"/* "$1"/.*; do   # second glob catches a dot-prefixed worktree path
                 name="${d##*/}"
                 [[ "$name" == . || "$name" == .. ]] && continue
@@ -1545,6 +1664,14 @@ else
             )
         }
         _apply_nested_protected
+
+        # The guards sit on the $workspace view. If the project is also reachable
+        # read-write at its own path (a repo under /tmp, or below a `-m dir:rw`),
+        # make that second view read-only.
+        if [[ "$workspace" != "$current_dir" ]]; then
+            _mount_state "$current_dir"
+            [[ "$_MOUNT_STATE" == rw ]] && bwrap_args+=(--ro-bind "$current_dir" "$current_dir")
+        fi
     fi
 fi
 
@@ -1634,6 +1761,12 @@ if [[ "$keep_env_mode" != true ]]; then
 
     # SSH agent forwarding env var (socket validated once at the mount site)
     [[ "$ssh_agent_ok" == true ]] && _setenv_if_set SSH_AUTH_SOCK
+
+    # GitHub tokens (gh CLI, git push/pull, MCP servers); --keep-env inherits them
+    if [[ "$git_mode" == true ]]; then
+        _setenv_if_set GH_TOKEN
+        _setenv_if_set GITHUB_TOKEN
+    fi
 fi
 
 # Hardcoded env-var overrides — KEY=VALUE pairs forced into the sandbox,
@@ -1666,7 +1799,8 @@ _setenv_pairs "${_hardcoded_env_vars[@]}"
 # excludes the sandboxed session from --resume/--continue/history,
 # breaking blaude -c, TEAM_NAME is the parent's agent-team membership,
 # REMOTE/REMOTE_SESSION_ID the parent's claude.ai cloud-session
-# identity, EFFORT the parent turn's effort level, PROJECT_DIR the
+# identity (REMOTE_SESSION_UUID and CLAUDE_RUNNER_SESSION_UUID its
+# self-hosted-runner form, 2.1.328), EFFORT the parent turn's effort level, PROJECT_DIR the
 # parent's cwd, MESSAGING_SOCKET (2.1.224)/MESSAGING_TOKEN (2.1.228) the
 # parent's cross-session inbox socket and the token that authenticates a
 # write to it, PID its process ID (2.1.214), and JOB_DIR the parent
@@ -1690,6 +1824,7 @@ _hardcoded_unsetenv_vars=(
     CLAUDE_CODE_SESSION_ID CLAUDE_CODE_BRIDGE_SESSION_ID
     CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_TEAM_NAME
     CLAUDE_CODE_REMOTE CLAUDE_CODE_REMOTE_SESSION_ID
+    CLAUDE_CODE_REMOTE_SESSION_UUID CLAUDE_RUNNER_SESSION_UUID
     CLAUDE_EFFORT CLAUDE_PROJECT_DIR
     CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_PID
     CLAUDE_JOB_DIR
@@ -1754,38 +1889,23 @@ claude_env_vars=(
     # MCP_SERVER_CONNECTION_BATCH_SIZE tunable — are matched by the MCP_SERVER_*
     # glob in the passthrough loop below, so neither is listed explicitly here.
     # (MCP_REMOTE_SERVER_* does not match that glob, hence its explicit entry above.)
-    # MCP_SDK_GENERATION pins the MCP client runtime (v1/v2) while Claude Code
-    # migrates between them (2.1.218+); MCP_SDK_* misses that glob too.
+    # MCP_SDK_GENERATION=v1 selects a compatibility mode of the v2 MCP client (the
+    # v1 client is gone since 2.1.323); MCP_SDK_* misses that glob too.
     MCP_SDK_GENERATION
-    # OpenTelemetry exporter + W3C trace context
-    OTEL_METRICS_EXPORTER OTEL_LOGS_EXPORTER OTEL_TRACES_EXPORTER
-    OTEL_EXPORTER_OTLP_PROTOCOL OTEL_EXPORTER_OTLP_ENDPOINT OTEL_EXPORTER_OTLP_HEADERS
-    OTEL_EXPORTER_OTLP_TIMEOUT
-    OTEL_EXPORTER_OTLP_METRICS_PROTOCOL OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
-    OTEL_EXPORTER_OTLP_LOGS_PROTOCOL OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
-    OTEL_EXPORTER_OTLP_TRACES_PROTOCOL OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
-    # Generic grpc OTLP credentials; the per-signal METRICS_* variants override
-    # them. All five name files — bound read-only in the mTLS loop above.
-    OTEL_EXPORTER_OTLP_CLIENT_KEY OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE
-    OTEL_EXPORTER_OTLP_CERTIFICATE
-    OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE
-    OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
-    OTEL_METRIC_EXPORT_INTERVAL OTEL_LOGS_EXPORT_INTERVAL OTEL_TRACES_EXPORT_INTERVAL
-    OTEL_LOG_USER_PROMPTS OTEL_LOG_ASSISTANT_RESPONSES OTEL_LOG_TOOL_DETAILS OTEL_LOG_TOOL_CONTENT
-    OTEL_METRICS_INCLUDE_SESSION_ID OTEL_METRICS_INCLUDE_VERSION OTEL_METRICS_INCLUDE_ACCOUNT_UUID
-    OTEL_METRICS_INCLUDE_ENTRYPOINT OTEL_METRICS_INCLUDE_RESOURCE_ATTRIBUTES
-    OTEL_METRICS_INCLUDE_REPOSITORY OTEL_LOG_MANAGED_SETTINGS
-    OTEL_RESOURCE_ATTRIBUTES OTEL_RESOURCE_INCLUDE_HOST OTEL_LOG_RAW_API_BODIES
-    # Standard OTel SDK attribute-length caps (Claude Code 2.1.214+); the per-signal
-    # LOGRECORD/SPAN variants are read the same way.
-    OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT
-    OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT
+    # OpenTelemetry. Every OTEL_* name (exporters, per-signal endpoints/headers,
+    # content-logging toggles, SDK limits) is matched by the OTEL_* glob in the
+    # passthrough loop below: the prefix is the OTel spec's own namespace and
+    # Claude Code adds to it most releases. The ones that name files still need
+    # the bind loop above. Listed here: W3C trace context and the unprefixed toggles.
     TRACEPARENT TRACESTATE
     # Detailed beta tracing: with ENABLE_BETA_TRACING_DETAILED=1, logs and traces
     # go to BETA_TRACING_ENDPOINT instead of the exporters configured above.
     BETA_TRACING_ENDPOINT ENABLE_BETA_TRACING_DETAILED
+    # Accepted alias of CLAUDE_CODE_ENHANCED_TELEMETRY_BETA (span tracing).
+    ENABLE_ENHANCED_TELEMETRY_BETA
     # Bash / shell tool tunables
     BASH_DEFAULT_TIMEOUT_MS BASH_MAX_OUTPUT_LENGTH BASH_MAX_TIMEOUT_MS
+    BASH_DEFAULT_BACKGROUND_TIMEOUT_MS
     # Token & retry limits
     MAX_THINKING_TOKENS MAX_MCP_OUTPUT_TOKENS MAX_STRUCTURED_OUTPUT_RETRIES
     SLASH_COMMAND_TOOL_CHAR_BUDGET API_TIMEOUT_MS API_FORCE_IDLE_TIMEOUT
@@ -1863,7 +1983,7 @@ if [[ "$keep_env_mode" != true ]]; then
         if [[ -n "${_env_whitelist[$name]:-}" || \
               "$name" == ANTHROPIC_* || "$name" == CLAUDE_* || \
               "$name" == VERTEX_REGION_* || "$name" == DISABLE_PROMPT_CACHING* || \
-              "$name" == MCP_DISCOVERY_CACHE* || \
+              "$name" == MCP_DISCOVERY_CACHE* || "$name" == OTEL_* || \
               "$name" == WARP_* || "$name" == MCP_SERVER_* || \
               "$name" == *_WEBHOOK || "$name" == WEBSHARE_* ]]; then
             _setenv_if_set "$name"
@@ -1877,7 +1997,48 @@ fi
 
 _setenv_pairs "${env_args[@]}"
 
+# Auto-detect the osc52-clipboard wrapper. It runs on the host side and bridges the
+# clipboard, which the sandbox can't reach (no X11/Wayland access, on purpose):
+# copies out of OSC 52, and pastes on Ctrl+V. See CLAUDE.md.
+_clipboard_cmd=""
+if [[ "$no_clipboard" != true ]]; then
+    # Derive blaude's directory without forking readlink on the common case.
+    # readlink is only needed when $0 is a symlink (rare — e.g. installed to
+    # /usr/local/bin via `ln -s`).
+    if [[ -L "$0" ]]; then
+        _blaude_dir=$(readlink -f "$0")
+        _blaude_dir=${_blaude_dir%/*}
+    elif [[ "$0" == */* ]]; then
+        _blaude_dir="${0%/*}"
+    else
+        _blaude_dir=""  # bare name via PATH — fall through to command -v
+    fi
+    if [[ -n "$_blaude_dir" && -x "$_blaude_dir/osc52-clipboard" ]]; then
+        _clipboard_cmd="$_blaude_dir/osc52-clipboard"
+    else
+        _clipboard_cmd=$(command -v osc52-clipboard 2>/dev/null || true)
+    fi
+    if [[ -n "$_clipboard_cmd" ]] && ! command -v python3 &>/dev/null; then
+        echo "Warning: osc52-clipboard needs python3; copy and paste are limited." >&2
+        _clipboard_cmd=""
+    elif [[ -z "$_clipboard_cmd" && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" && -t 0 && -t 1 ]]; then
+        echo "Warning: osc52-clipboard not found next to blaude or on PATH." >&2
+        echo "  Ctrl+V won't work, and copying needs a terminal with OSC 52 support." >&2
+        echo "  See 'Clipboard support' in the README, or pass --no-clipboard." >&2
+    fi
+fi
+# Setting OSC52_PASTE_DIR turns on Ctrl+V handling. The wrapper creates the dir and
+# saves a pasted image there; the sandbox sees it read-only (-try: the wrapper skips
+# creating it when no clipboard tool is available). Off for --exec, where Ctrl+V may
+# mean something else (vim, a shell's quoted-insert).
+_paste_dir=""
+if [[ -n "$_clipboard_cmd" && "$exec_mode" != true ]]; then
+    _paste_dir="$_cache_dir/paste-${HOSTNAME:-host}-$$"
+    bwrap_args+=(--ro-bind-try "$_paste_dir" "$_paste_dir")
+fi
+
 # --- Build command ---
+_bwrap_opts_end=${#bwrap_args[@]}  # what follows is the command, not bwrap options
 
 if [[ "$exec_mode" == true ]]; then
     # --exec: run arbitrary command
@@ -1890,16 +2051,9 @@ elif [[ "$rc_subcommand" == true ]]; then
     # token and rejects --dangerously-skip-permissions (Remote Control enforces
     # permission prompts regardless). Forward it verbatim without that flag.
     bwrap_args+=(claude "${command_args[@]}")
-elif [[ ${#command_args[@]} -eq 0 ]]; then
-    # No args: interactive claude (or -p for piped input)
-    if [[ -t 0 ]]; then
-        bwrap_args+=(claude --dangerously-skip-permissions)
-    else
-        # Piped input with no command - send to claude -p
-        bwrap_args+=(claude --dangerously-skip-permissions -p)
-    fi
 else
-    # Pass accumulated args to claude
+    # Piped input with no arguments: send it to claude -p
+    [[ ${#command_args[@]} -eq 0 && ! -t 0 ]] && command_args=(-p)
     bwrap_args+=(claude --dangerously-skip-permissions "${command_args[@]}")
 fi
 
@@ -1945,33 +2099,25 @@ if [[ "${ASCIINEMA_REC:-}" == "1" ]]; then
     fi
 fi
 
-# Auto-detect osc52-clipboard wrapper (intercepts OSC 52 sequences for VTE terminals
-# that lack native OSC 52 support, e.g. Terminator, GNOME Terminal, XFCE Terminal)
-_clipboard_cmd=""
-if [[ "$no_clipboard" != true ]]; then
-    # Derive blaude's directory without forking readlink on the common case.
-    # readlink is only needed when $0 is a symlink (rare — e.g. installed to
-    # /usr/local/bin via `ln -s`).
-    if [[ -L "$0" ]]; then
-        _blaude_dir=$(readlink -f "$0")
-        _blaude_dir=${_blaude_dir%/*}
-    elif [[ "$0" == */* ]]; then
-        _blaude_dir="${0%/*}"
-    else
-        _blaude_dir=""  # bare name via PATH — fall through to command -v
-    fi
-    if [[ -n "$_blaude_dir" && -x "$_blaude_dir/osc52-clipboard" ]]; then
-        _clipboard_cmd="$_blaude_dir/osc52-clipboard"
-    else
-        _clipboard_cmd=$(command -v osc52-clipboard 2>/dev/null || true)
-    fi
-fi
 if [[ -n "$_clipboard_cmd" ]]; then
     _dbg "Clipboard proxy: $_clipboard_cmd"
-    final_cmd=("$_clipboard_cmd" "$_bwrap_bin" "${bwrap_args[@]}")
-else
-    final_cmd=("$_bwrap_bin" "${bwrap_args[@]}")
+    if [[ -n "$_paste_dir" ]]; then
+        export OSC52_PASTE_DIR="$_paste_dir"
+        # Sweep the image dirs of killed sessions; the wrapper removes its own on exit.
+        # Only this host's: PIDs of a container or NFS peer sharing $HOME mean nothing here.
+        for _stale in "$_cache_dir/paste-${HOSTNAME:-host}"-*; do
+            _pid=${_stale#"$_cache_dir/paste-${HOSTNAME:-host}-"}
+            # All digits, or it belongs to a host whose name merely starts the same
+            [[ "$_pid" =~ ^[0-9]+$ && -d "$_stale" && ! -d "/proc/$_pid" ]] && rm -rf -- "$_stale"
+        done
+        unset _stale _pid
+    fi
 fi
+# The options hold every API key as --setenv, and /proc/<pid>/cmdline is world-
+# readable: hand them over on a file descriptor (inherited across exec, like
+# resolv_fd). Only the command itself stays on the command line.
+exec {_opts_fd}< <(printf '%s\0' "${bwrap_args[@]:0:_bwrap_opts_end}")
+final_cmd=(${_clipboard_cmd:+"$_clipboard_cmd"} "$_bwrap_bin" --args "$_opts_fd" "${bwrap_args[@]:_bwrap_opts_end}")
 
 # Detect AppArmor user namespace restriction (Ubuntu 24.04+).
 # bwrap needs user namespaces, which AppArmor may block by default.
@@ -2014,8 +2160,10 @@ if [[ "$wsl_mode" == true ]]; then
             echo "  For best reliability, move your project to the Linux filesystem:" >&2
             echo "  e.g., /home/\$USER/projects/ instead of /mnt/c/..." >&2
             echo "" >&2
-            read -n 1 -s -r -p "Press any key to continue..." >&2
-            echo "" >&2
+            if [[ -t 0 ]]; then  # never eat piped input
+                read -n 1 -s -r -p "Press any key to continue..." >&2
+                echo "" >&2
+            fi
             : > "$wsl_mnt_warned" 2>/dev/null || true
         fi
     fi

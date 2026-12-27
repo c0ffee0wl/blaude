@@ -8,7 +8,7 @@
 | `# Google Cloud auth (Vertex AI)` | `GCLOUD_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS`, `CLOUD_ML_REGION` |
 | `# GPG` | `GPG_TTY`, `GNUPGHOME` |
 | `# MCP standards` | `MCP_TIMEOUT`, `MCP_TOOL_TIMEOUT`, `ENABLE_TOOL_SEARCH`, `ENABLE_CLAUDEAI_MCP_SERVERS` |
-| `# OpenTelemetry exporter + W3C trace context` | `OTEL_*`, `TRACEPARENT`, `TRACESTATE` |
+| `# OpenTelemetry` | `TRACEPARENT`, `TRACESTATE`, `ENABLE_BETA_TRACING_DETAILED`, `ENABLE_ENHANCED_TELEMETRY_BETA` (`OTEL_*` itself is prefix-matched) |
 | `# Bash / shell tool tunables` | `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_*` |
 | `# Token & retry limits` | `MAX_THINKING_TOKENS`, `MAX_MCP_OUTPUT_TOKENS`, `API_TIMEOUT_MS`, `FALLBACK_FOR_ALL_PRIMARY_MODELS` |
 | `# Network & TLS` | `HTTP_PROXY`, `HTTPS_PROXY`, `SOCKS_PROXY`, `NO_PROXY` **and their lowercase twins** (`https_proxy` et al. — Claude Code reads the lowercase form first), `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED` |
@@ -27,6 +27,7 @@
 - **`VERTEX_REGION_*`**: all Vertex per-model region overrides plus `VERTEX_REGION_DEFAULT` / `VERTEX_REGION_SMALL_FAST_MODEL` — new models need no blaude change
 - **`DISABLE_PROMPT_CACHING*`**: the bare toggle and every per-model `DISABLE_PROMPT_CACHING_<MODEL>` variant
 - **`MCP_SERVER_*`**: env-based MCP server config (`MCP_SERVER_<SERVER_ID>=<COMMAND>`) plus `MCP_SERVER_CONNECTION_BATCH_SIZE`. Note it does **not** cover other `MCP_*` names — `MCP_SDK_GENERATION`, `MCP_REMOTE_SERVER_*` and the timeout knobs are all enumerated explicitly
+- **`OTEL_*`**: the whole OpenTelemetry namespace. New names need no change unless they point to a file (then add a bind)
 - **`WARP_*`**: Warp/zap terminal integration (notification hooks gate on these)
 - **`*_WEBHOOK`** and **`WEBSHARE_*`**: other prefix patterns in the loop
 
